@@ -100,3 +100,21 @@ variable "log_retention_days" {
   type        = number
   default     = 30
 }
+
+variable "runner_source_repo_url" {
+  description = "Public HTTPS URL of the eks-lifecycle source the BuildRunner stage builds the runner image from."
+  type        = string
+  default     = "https://github.com/hegarty/eks-lifecycle.git"
+}
+
+variable "runner_source_ref" {
+  description = "Branch the BuildRunner stage builds from. Only a protected branch belongs here - the image runs with platform-admin rights."
+  type        = string
+  default     = "main"
+}
+
+variable "protected_bucket_names" {
+  description = "Retained data buckets whose objects the platform role may never delete (bucket deletion is denied for all buckets regardless)."
+  type        = list(string)
+  default     = []
+}

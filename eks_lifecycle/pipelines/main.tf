@@ -201,7 +201,9 @@ data "aws_iam_policy_document" "platform_guardrails" {
     actions = [
       "iam:CreateUser", "iam:CreateAccessKey", "iam:CreateLoginProfile", "iam:UpdateLoginProfile",
       "iam:AttachUserPolicy", "iam:PutUserPolicy", "iam:AddUserToGroup", "iam:CreateServiceSpecificCredential",
-      "iam:CreateOpenIDConnectProvider", "iam:UpdateOpenIDConnectProviderThumbprint", "iam:CreateSAMLProvider", "iam:UpdateSAMLProvider",
+      "iam:CreateOpenIDConnectProvider", "iam:DeleteOpenIDConnectProvider", "iam:UpdateOpenIDConnectProviderThumbprint",
+      "iam:AddClientIDToOpenIDConnectProvider", "iam:RemoveClientIDFromOpenIDConnectProvider",
+      "iam:CreateSAMLProvider", "iam:UpdateSAMLProvider", "iam:DeleteSAMLProvider",
       "organizations:*", "account:*", "sso:*", "sso-directory:*", "identitystore:*",
     ]
     resources = ["*"]
@@ -257,6 +259,18 @@ data "aws_iam_policy_document" "platform_guardrails" {
       "ecr:DeleteRepository", "kms:ScheduleKeyDeletion", "kms:DisableKey",
     ]
     resources = ["*"]
+  }
+  # Bucket deletion is denied above, but a bucket's CONTENTS could still be
+  # emptied first (e.g. force_destroy). Retained data buckets' objects are
+  # never deleted by up/down, so deny it outright.
+  dynamic "statement" {
+    for_each = length(var.protected_bucket_names) > 0 ? [1] : []
+    content {
+      sid       = "NeverDeleteRetainedBucketObjects"
+      effect    = "Deny"
+      actions   = ["s3:DeleteObject", "s3:DeleteObjectVersion", "s3:PutLifecycleConfiguration", "s3:PutBucketVersioning"]
+      resources = flatten([for b in var.protected_bucket_names : ["${local.arn_prefix}:s3:::${b}", "${local.arn_prefix}:s3:::${b}/*"]])
+    }
   }
 
   statement {
@@ -439,7 +453,7 @@ data "aws_iam_policy_document" "codepipeline" {
   statement {
     sid       = "RunStages"
     actions   = ["codebuild:StartBuild", "codebuild:BatchGetBuilds", "codebuild:StopBuild"]
-    resources = [for p in aws_codebuild_project.stage : p.arn]
+    resources = concat([for p in aws_codebuild_project.stage : p.arn], [aws_codebuild_project.build_runner.arn])
   }
   statement {
     sid       = "RunnerImageSource"
@@ -459,6 +473,12 @@ locals {
     up   = ["platform-up", "apps-up", "verify-up"]
     down = ["apps-down", "platform-down", "verify-down"]
   }
+
+  # Stage name -> CodeBuild project name, BuildRunner included.
+  stage_projects = merge(
+    { for k, p in aws_codebuild_project.stage : k => p.name },
+    { build-runner = aws_codebuild_project.build_runner.name },
+  )
 }
 
 resource "aws_codepipeline" "lifecycle" {
@@ -493,7 +513,7 @@ resource "aws_codepipeline" "lifecycle" {
   }
 
   dynamic "stage" {
-    for_each = each.value
+    for_each = concat(["build-runner"], each.value)
     content {
       name = replace(title(replace(stage.value, "-", " ")), " ", "")
       action {
@@ -504,7 +524,7 @@ resource "aws_codepipeline" "lifecycle" {
         version         = "1"
         input_artifacts = ["runner"]
         configuration = {
-          ProjectName = aws_codebuild_project.stage[stage.value].name
+          ProjectName = local.stage_projects[stage.value]
         }
       }
     }
@@ -627,4 +647,123 @@ resource "aws_sns_topic_subscription" "email" {
   topic_arn = aws_sns_topic.alerts.arn
   protocol  = "email"
   endpoint  = var.alert_email
+}
+
+# --- BuildRunner: rebuild the runner image at the start of every run ---------
+#
+# First stage of BOTH pipelines. It rebuilds the runner image from the
+# eks-lifecycle source's protected branch and pushes `:latest`, which every
+# later stage pulls - so the eks-lifecycle binary and the lifecycle.yaml
+# baked into it can never lag behind that branch. Before this stage existed
+# the image was rebuilt by hand; on 2026-12-06 a stale image ran an old
+# lifecycle.yaml and tried to destroy newly-retained secrets (the guardrails
+# denied it). eks-prod is likewise cloned fresh by the platform stages, so a
+# run now always uses both repositories as they are on their branches.
+
+resource "aws_iam_role" "runner_build" {
+  name               = "${local.p}-runner-build"
+  assume_role_policy = data.aws_iam_policy_document.codebuild_assume.json
+}
+
+# Least privilege: its own logs, read its input artifact, push to the runner
+# repository only.
+data "aws_iam_policy_document" "runner_build" {
+  statement {
+    sid       = "OwnLogs"
+    actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+    resources = ["${aws_cloudwatch_log_group.build_runner.arn}:*"]
+  }
+  statement {
+    sid       = "PipelineInputArtifacts"
+    actions   = ["s3:GetObject", "s3:GetObjectVersion"]
+    resources = ["${aws_s3_bucket.artifacts.arn}/*"]
+  }
+  statement {
+    sid       = "EcrAuth"
+    actions   = ["ecr:GetAuthorizationToken"]
+    resources = ["*"]
+  }
+  statement {
+    sid = "PushRunnerImage"
+    actions = [
+      "ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:CompleteLayerUpload",
+      "ecr:GetDownloadUrlForLayer", "ecr:InitiateLayerUpload", "ecr:PutImage", "ecr:UploadLayerPart",
+    ]
+    resources = [var.runner_repository_arn]
+  }
+}
+
+resource "aws_iam_role_policy" "runner_build" {
+  name   = "${local.p}-runner-build"
+  role   = aws_iam_role.runner_build.id
+  policy = data.aws_iam_policy_document.runner_build.json
+}
+
+resource "aws_cloudwatch_log_group" "build_runner" {
+  name              = "/aws/codebuild/${local.p}-build-runner"
+  retention_in_days = var.log_retention_days
+}
+
+resource "aws_codebuild_project" "build_runner" {
+  name          = "${local.p}-build-runner"
+  description   = "Rebuild the runner image from ${var.runner_source_repo_url}@${var.runner_source_ref} before the run"
+  service_role  = aws_iam_role.runner_build.arn
+  build_timeout = 30
+
+  artifacts {
+    type = "CODEPIPELINE"
+  }
+
+  environment {
+    compute_type    = "BUILD_GENERAL1_SMALL"
+    image           = "aws/codebuild/amazonlinux-x86_64-standard:5.0"
+    type            = "LINUX_CONTAINER"
+    privileged_mode = true # docker build
+
+    environment_variable {
+      name  = "SOURCE_REPO_URL"
+      value = var.runner_source_repo_url
+    }
+    environment_variable {
+      name  = "SOURCE_REF"
+      value = var.runner_source_ref
+    }
+    environment_variable {
+      name  = "IMAGE_REPO"
+      value = var.runner_repository_url
+    }
+  }
+
+  logs_config {
+    cloudwatch_logs {
+      group_name = aws_cloudwatch_log_group.build_runner.name
+    }
+  }
+
+  source {
+    type = "CODEPIPELINE"
+    buildspec = yamlencode({
+      version = "0.2"
+      phases = {
+        pre_build = {
+          commands = [
+            "git clone --depth 1 --branch \"$SOURCE_REF\" \"$SOURCE_REPO_URL\" /tmp/src",
+            "COMMIT=$(git -C /tmp/src rev-parse --short=12 HEAD); echo \"building $SOURCE_REPO_URL@$COMMIT\"",
+            "aws ecr get-login-password --region \"$AWS_REGION\" | docker login --username AWS --password-stdin \"$${IMAGE_REPO%%/*}\"",
+          ]
+        }
+        build = {
+          commands = ["docker build --pull -f /tmp/src/infra/runner/Dockerfile -t \"$IMAGE_REPO:$COMMIT\" -t \"$IMAGE_REPO:latest\" /tmp/src"]
+        }
+        post_build = {
+          commands = [
+            # Only push if the build succeeded (post_build runs either way).
+            "if [ \"$CODEBUILD_BUILD_SUCCEEDING\" = 1 ]; then docker push \"$IMAGE_REPO:$COMMIT\" && docker push \"$IMAGE_REPO:latest\"; else echo 'build failed: not pushing'; exit 1; fi",
+          ]
+        }
+      }
+    })
+  }
+
+  depends_on = [aws_iam_role_policy.runner_build]
 }
