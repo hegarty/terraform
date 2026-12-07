@@ -42,3 +42,33 @@ variable "lifecycle_rules" {
   }))
   default = []
 }
+
+variable "object_lock" {
+  description = <<-EOT
+    Optional S3 Object Lock default retention, applied to every new object
+    version: { mode = "GOVERNANCE" | "COMPLIANCE", days = number }.
+    Object Lock can only be enabled when the bucket is created, and needs
+    versioning. GOVERNANCE lets a principal with s3:BypassGovernanceRetention
+    remove a lock; COMPLIANCE cannot be lifted by anyone, including root.
+  EOT
+  type = object({
+    mode = string
+    days = number
+  })
+  default = null
+
+  validation {
+    condition     = var.object_lock == null || contains(["GOVERNANCE", "COMPLIANCE"], try(var.object_lock.mode, ""))
+    error_message = "object_lock.mode must be GOVERNANCE or COMPLIANCE."
+  }
+  validation {
+    condition     = var.object_lock == null || try(var.object_lock.days, 0) >= 1
+    error_message = "object_lock.days must be at least 1."
+  }
+}
+
+variable "deny_insecure_transport" {
+  type        = bool
+  default     = false
+  description = "Attach a bucket policy denying every request not made over TLS"
+}
