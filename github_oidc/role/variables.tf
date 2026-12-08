@@ -23,6 +23,10 @@ variable "subjects" {
   description = <<-EOT
     Exact GitHub OIDC "sub" values allowed to assume the role, e.g.
     "repo:OWNER/REPO:ref:refs/heads/main" or "repo:OWNER/REPO:environment:production".
+    Repositories using GitHub's immutable subject format (the repo's
+    actions/oidc/customization/sub reports use_immutable_subject: true) send
+    "repo:OWNER@OWNER_ID/REPO@REPO_ID:..."; use that form for them. It also
+    pins the numeric IDs, so a renamed or re-created repo can't match.
     Wildcards are rejected: a pattern such as "repo:OWNER/*" would let any
     repository (or any branch/PR) assume the role.
   EOT
@@ -38,9 +42,9 @@ variable "subjects" {
   }
   validation {
     condition = alltrue([for s in var.subjects : can(regex(
-      "^repo:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+:(ref:refs/(heads|tags)/[^\\s]+|environment:[^\\s]+|pull_request)$", s
+      "^repo:[A-Za-z0-9_.-]+(@[0-9]+)?/[A-Za-z0-9_.-]+(@[0-9]+)?:(ref:refs/(heads|tags)/[^\\s]+|environment:[^\\s]+|pull_request)$", s
     ))])
-    error_message = "Each subject must look like repo:OWNER/REPO:ref:refs/heads/BRANCH, :ref:refs/tags/TAG, :environment:NAME or :pull_request."
+    error_message = "Each subject must look like repo:OWNER/REPO (or repo:OWNER@ID/REPO@ID):ref:refs/heads/BRANCH, :ref:refs/tags/TAG, :environment:NAME or :pull_request."
   }
 }
 

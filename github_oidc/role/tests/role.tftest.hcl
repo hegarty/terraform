@@ -86,3 +86,23 @@ run "rejects_invalid_policy_json" {
   }
   expect_failures = [var.policy]
 }
+
+run "accepts_immutable_subject" {
+  command = plan
+  variables {
+    subjects = ["repo:hegarty@1572067/shop_product_portfolio@1485946124:ref:refs/heads/main"]
+  }
+
+  assert {
+    condition     = jsondecode(aws_iam_role.this.assume_role_policy).Statement[0].Condition.StringEquals["token.actions.githubusercontent.com:sub"] == ["repo:hegarty@1572067/shop_product_portfolio@1485946124:ref:refs/heads/main"]
+    error_message = "the immutable subject must be pinned exactly"
+  }
+}
+
+run "rejects_non_numeric_ids" {
+  command = plan
+  variables {
+    subjects = ["repo:hegarty@x/shop_product_portfolio@1485946124:ref:refs/heads/main"]
+  }
+  expect_failures = [var.subjects]
+}
