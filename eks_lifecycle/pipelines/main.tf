@@ -30,7 +30,7 @@ locals {
   projects = {
     platform-up = {
       role    = "platform"
-      compute = "BUILD_GENERAL1_MEDIUM"
+      compute = var.platform_compute_type
       timeout = var.platform_timeout_minutes
       desc    = "eks-lifecycle up: build the platform (cluster, nodes, NAT, add-ons)"
       commands = [
@@ -39,7 +39,7 @@ locals {
     }
     platform-down = {
       role    = "platform"
-      compute = "BUILD_GENERAL1_MEDIUM"
+      compute = var.platform_compute_type
       timeout = var.platform_timeout_minutes
       desc    = "eks-lifecycle down: tear down the platform, keep retained data"
       commands = [

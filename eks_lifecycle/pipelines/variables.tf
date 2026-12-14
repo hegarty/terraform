@@ -53,6 +53,17 @@ variable "parallelism" {
   default     = 8
 }
 
+variable "platform_compute_type" {
+  description = "CodeBuild compute type for the platform-up/down builds (each runs up to `parallelism` Terraform processes at once)."
+  type        = string
+  default     = "BUILD_GENERAL1_MEDIUM"
+
+  validation {
+    condition     = contains(["BUILD_GENERAL1_SMALL", "BUILD_GENERAL1_MEDIUM", "BUILD_GENERAL1_LARGE", "BUILD_GENERAL1_XLARGE", "BUILD_GENERAL1_2XLARGE"], var.platform_compute_type)
+    error_message = "platform_compute_type must be a BUILD_GENERAL1_* compute type."
+  }
+}
+
 variable "persistent_volume_count" {
   description = "Number of retained EBS data volumes the verify stages expect."
   type        = number
