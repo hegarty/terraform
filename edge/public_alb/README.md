@@ -11,7 +11,8 @@ SSM String parameter holding comma-separated IPv4 addresses or CIDRs; the WAF th
 403 (`forbidden_body`) to every other source on every hostname, before any routing or
 redirect. The module only reads the parameter (addresses stay out of Git; they are in
 Terraform state). A missing parameter, an empty list, IPv6, or a prefix shorter than /8
-fails the plan. Change the list by updating the parameter and the IP set (or re-applying).
+fails the plan. `allowed_nat_gateway_ids` adds those NAT gateways' current public IPs, so
+workloads in private subnets can still call these hostnames. Change the list by updating the parameter and the IP set (or re-applying).
 
 Built for runtime-independent public endpoints (shop_docs ADR-0019): the cluster
 or ECS service attaches to the target groups; the hostname and certificate never

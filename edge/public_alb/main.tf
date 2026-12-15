@@ -196,7 +196,17 @@ locals {
     for c in split(",", nonsensitive(data.aws_ssm_parameter.allowed_sources[0].value)) : trimspace(c)
   ])) : []
   # Bare addresses become /32, so the parameter can hold "203.0.113.7".
-  allowed_ipv4 = [for c in local.allowed_cidrs : strcontains(c, "/") ? c : "${c}/32"]
+  # NAT gateway addresses are added so workloads behind them can call these
+  # hostnames (e.g. an app fetching its OIDC issuer's discovery and tokens).
+  allowed_ipv4 = distinct(concat(
+    [for c in local.allowed_cidrs : strcontains(c, "/") ? c : "${c}/32"],
+    [for n in data.aws_nat_gateway.allowed : "${n.public_ip}/32"],
+  ))
+}
+
+data "aws_nat_gateway" "allowed" {
+  for_each = local.allow_list ? toset(var.allowed_nat_gateway_ids) : toset([])
+  id       = each.value
 }
 
 # ---- WAF: source allow-list (optional) -------------------------------------
@@ -205,7 +215,9 @@ locals {
 # (HTTP redirects included). The list lives in an SSM String parameter
 # (comma-separated IPv4 addresses or CIDRs) that this module only reads, so
 # addresses stay out of Git; they are in Terraform state, like every other
-# input. Missing or empty parameter -> the plan fails (closed, not open).
+# input. allowed_nat_gateway_ids adds those gateways' current public IPs, so
+# disposable NATs need no manual update. Missing or empty parameter -> the
+# plan fails (closed, not open).
 
 data "aws_ssm_parameter" "allowed_sources" {
   count = local.allow_list ? 1 : 0

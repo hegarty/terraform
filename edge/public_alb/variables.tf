@@ -65,6 +65,12 @@ variable "allowed_source_parameter" {
   EOT
 }
 
+variable "allowed_nat_gateway_ids" {
+  type        = list(string)
+  default     = []
+  description = "With allowed_source_parameter: NAT gateways whose current public IPs are also allowed (workloads in private subnets calling these hostnames)"
+}
+
 variable "forbidden_body" {
   type        = string
   default     = "Forbidden"
