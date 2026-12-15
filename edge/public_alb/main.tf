@@ -191,12 +191,62 @@ resource "aws_lb_listener_rule" "route" {
 
 locals {
   strict_hosts = distinct([for r in values(var.routes) : r.hostname if r.strict_paths])
+  allow_list   = var.allowed_source_parameter != null
+  allowed_cidrs = local.allow_list ? distinct(compact([
+    for c in split(",", nonsensitive(data.aws_ssm_parameter.allowed_sources[0].value)) : trimspace(c)
+  ])) : []
+  # Bare addresses become /32, so the parameter can hold "203.0.113.7".
+  # NAT gateway addresses are added so workloads behind them can call these
+  # hostnames (e.g. an app fetching its OIDC issuer's discovery and tokens).
+  allowed_ipv4 = distinct(concat(
+    [for c in local.allowed_cidrs : strcontains(c, "/") ? c : "${c}/32"],
+    [for n in data.aws_nat_gateway.allowed : "${n.public_ip}/32"],
+  ))
+}
+
+data "aws_nat_gateway" "allowed" {
+  for_each = local.allow_list ? toset(var.allowed_nat_gateway_ids) : toset([])
+  id       = each.value
+}
+
+# ---- WAF: source allow-list (optional) -------------------------------------
+# When allowed_source_parameter is set, every request whose source address is
+# not in the list gets a fixed 403 before any other rule or listener action
+# (HTTP redirects included). The list lives in an SSM String parameter
+# (comma-separated IPv4 addresses or CIDRs) that this module only reads, so
+# addresses stay out of Git; they are in Terraform state, like every other
+# input. allowed_nat_gateway_ids adds those gateways' current public IPs, so
+# disposable NATs need no manual update. Missing or empty parameter -> the
+# plan fails (closed, not open).
+
+data "aws_ssm_parameter" "allowed_sources" {
+  count = local.allow_list ? 1 : 0
+  name  = var.allowed_source_parameter
+}
+
+resource "aws_wafv2_ip_set" "allowed_sources" {
+  count              = local.allow_list ? 1 : 0
+  name               = "${var.name}-allowed-sources"
+  description        = "Source addresses allowed to reach ${var.name} (from SSM ${var.allowed_source_parameter})"
+  scope              = "REGIONAL"
+  ip_address_version = "IPV4"
+  addresses          = local.allowed_ipv4
+  tags               = var.tags
+
+  lifecycle {
+    precondition {
+      condition = length(local.allowed_ipv4) > 0 && alltrue([
+        for c in local.allowed_ipv4 : can(cidrhost(c, 0)) && !strcontains(c, ":") && tonumber(split("/", c)[1]) >= 8
+      ])
+      error_message = "allowed_source_parameter must hold at least one IPv4 address or CIDR (prefix /8 or longer), comma-separated."
+    }
+  }
 }
 
 resource "aws_wafv2_web_acl" "this" {
-  count       = length(local.strict_hosts) > 0 ? 1 : 0
+  count       = length(local.strict_hosts) > 0 || local.allow_list ? 1 : 0
   name        = "${var.name}-paths"
-  description = "Refuse encoded or dot-segment paths on strict hosts"
+  description = "Source allow-list and refusal of encoded or dot-segment paths on strict hosts"
   scope       = "REGIONAL"
   tags        = var.tags
 
@@ -210,54 +260,96 @@ resource "aws_wafv2_web_acl" "this" {
     content_type = "TEXT_PLAIN"
   }
 
-  rule {
-    name     = "encoded-paths-on-strict-hosts"
-    priority = 1
+  custom_response_body {
+    key          = "forbidden"
+    content      = var.forbidden_body
+    content_type = "TEXT_PLAIN"
+  }
 
-    action {
-      block {
-        custom_response {
-          response_code            = 404
-          custom_response_body_key = "not_found"
+  dynamic "rule" {
+    for_each = local.allow_list ? [1] : []
+    content {
+      name     = "source-not-allow-listed"
+      priority = 0
+
+      action {
+        block {
+          custom_response {
+            response_code            = 403
+            custom_response_body_key = "forbidden"
+          }
         }
       }
-    }
 
-    statement {
-      and_statement {
-        statement {
-          regex_match_statement {
-            regex_string = "^(${join("|", [for h in local.strict_hosts : replace(h, ".", "\\.")])})(:443)?$"
-            field_to_match {
-              single_header {
-                name = "host"
+      statement {
+        not_statement {
+          statement {
+            ip_set_reference_statement {
+              arn = aws_wafv2_ip_set.allowed_sources[0].arn
+            }
+          }
+        }
+      }
+
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "${var.name}-source-not-allowed"
+        sampled_requests_enabled   = true
+      }
+    }
+  }
+
+  dynamic "rule" {
+    for_each = length(local.strict_hosts) > 0 ? [1] : []
+    content {
+      name     = "encoded-paths-on-strict-hosts"
+      priority = 1
+
+      action {
+        block {
+          custom_response {
+            response_code            = 404
+            custom_response_body_key = "not_found"
+          }
+        }
+      }
+
+      statement {
+        and_statement {
+          statement {
+            regex_match_statement {
+              regex_string = "^(${join("|", [for h in local.strict_hosts : replace(h, ".", "\\.")])})(:443)?$"
+              field_to_match {
+                single_header {
+                  name = "host"
+                }
+              }
+              text_transformation {
+                priority = 0
+                type     = "LOWERCASE"
               }
             }
-            text_transformation {
-              priority = 0
-              type     = "LOWERCASE"
-            }
           }
-        }
-        statement {
-          regex_match_statement {
-            regex_string = "[%;\\\\]|/\\.\\."
-            field_to_match {
-              uri_path {}
-            }
-            text_transformation {
-              priority = 0
-              type     = "NONE"
+          statement {
+            regex_match_statement {
+              regex_string = "[%;\\\\]|/\\.\\."
+              field_to_match {
+                uri_path {}
+              }
+              text_transformation {
+                priority = 0
+                type     = "NONE"
+              }
             }
           }
         }
       }
-    }
 
-    visibility_config {
-      cloudwatch_metrics_enabled = true
-      metric_name                = "${var.name}-encoded-paths"
-      sampled_requests_enabled   = true
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "${var.name}-encoded-paths"
+        sampled_requests_enabled   = true
+      }
     }
   }
 
