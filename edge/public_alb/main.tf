@@ -227,7 +227,7 @@ data "aws_ssm_parameter" "allowed_sources" {
 resource "aws_wafv2_ip_set" "allowed_sources" {
   count              = local.allow_list ? 1 : 0
   name               = "${var.name}-allowed-sources"
-  description        = "Source addresses allowed to reach ${var.name} (from SSM ${var.allowed_source_parameter})"
+  description        = "Source addresses allowed to reach ${var.name}, from SSM ${var.allowed_source_parameter}"
   scope              = "REGIONAL"
   ip_address_version = "IPV4"
   addresses          = local.allowed_ipv4
